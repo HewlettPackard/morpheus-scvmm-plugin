@@ -485,10 +485,10 @@ class ScvmmApiServiceDiskAndImageSpec extends ScvmmSpec {
         scripts.any { it.contains('Read-SCLibraryShare') }
     }
 
-    def "insertContainerImage throws when both the import and the Copy-Item fallback fail"() {
+    def "insertContainerImage reports why when neither the import nor the Copy-Item fallback produces a VHD (#why)"() {
         given:
-        def failed = { String c -> new TaskResult(success: false, exitCode: '1', data: '[]', error: 'denied') }
-        respond(['Import-SCLibraryPhysicalResource': failed, 'Copy-Item': failed,
+        respond(['Import-SCLibraryPhysicalResource': { String c -> importResult },
+                 'Copy-Item'                        : { String c -> copyResult },
                  'Get-ChildItem'                    : TaskResults.raw('C:\\img.vhdx'),
                  'Get-SCVirtualHardDisk'            : TaskResults.raw('')])
 
@@ -497,7 +497,14 @@ class ScvmmApiServiceDiskAndImageSpec extends ScvmmSpec {
 
         then:
         def e = thrown(Exception)
-        e.message == 'Error in importing physical resource'
+        e.message == "Error in importing physical resource: ${reason}"
+
+        where:
+        why                          | importResult                                                                  | copyResult                                                                  || reason
+        'fallback error text'        | new TaskResult(success: false, exitCode: '1', data: '[]', error: 'import x') | new TaskResult(success: false, exitCode: '1', data: '[]', error: 'denied') || 'denied'
+        'only the import has text'   | new TaskResult(success: false, exitCode: '1', data: '[]', error: 'import x') | new TaskResult(success: false, exitCode: '1', data: '[]', error: '')       || 'import x'
+        'no text, non-zero exit'     | new TaskResult(success: false, exitCode: '1', data: '[]', error: '')         | new TaskResult(success: false, exitCode: '2', data: '[]', error: '')       || 'the command exited with code 2'
+        'success but no VHD'         | new TaskResult(success: true, exitCode: '0', data: '[]', error: '')          | new TaskResult(success: true, exitCode: '0', data: '[]', error: '')        || 'no VHD appeared in the SCVMM library under \\\\lib\\share\\images\\ubuntu_22_04'
     }
 
     def "insertContainerImage throws when the library VHD query fails"() {

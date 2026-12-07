@@ -147,6 +147,7 @@ class ScvmmApiService {
                 commands << "Get-SCVirtualHardDisk | where {\$_.SharePath -like \"${tgtFolder}\\*\"} | Select ID"
                 def importRes = wrapExecuteCommand(generateCommandString(commands.join(";")), opts)
                 rtn.imageId = libraryImportSucceeded(importRes) ? firstId(importRes) : null
+                String importFailure = null
 
                 if (!rtn.imageId) {
                     log.info("Import-SCLibraryPhysicalResource did not produce a library VHD (${describeResult(importRes)}). Trying with Copy-Item")
@@ -158,12 +159,13 @@ class ScvmmApiService {
                     rtn.imageId = libraryImportSucceeded(copyResult) ? firstId(copyResult) : null
                     if (!rtn.imageId) {
                         log.error("Error in Copy-Item: ${describeResult(copyResult)}")
+                        importFailure = importFailureReason(copyResult, importRes, tgtFolder)
                         out.success = false
                     }
                 }
 
                 if (!out.success) {
-                    throw new Exception("Error in importing physical resource")
+                    throw new Exception("Error in importing physical resource: ${importFailure ?: 'unknown error'}")
                 } else {
                     // Delete it from the temp directory
                     deleteImage(opts, imageName)
@@ -193,6 +195,20 @@ class ScvmmApiService {
 
     protected static String describeResult(result) {
         "success=${result?.success}, exitCode=${result?.exitCode}, error=${result?.error?.toString()?.trim() ?: 'none'}"
+    }
+
+    /**
+     * Reason shown to the user when neither the import nor the Copy-Item fallback produced a library VHD: the SCVMM
+     * error text of the fallback, else of the import, else what was observed (exit code or no VHD on the share).
+     */
+    protected static String importFailureReason(copyResult, importResult, String tgtFolder) {
+        String reason = cleanPowerShellError(copyResult?.error) ?: cleanPowerShellError(importResult?.error)
+        if (!reason) {
+            def failed = [copyResult, importResult].find { it != null && !libraryImportSucceeded(it) }
+            reason = failed ? "the command exited with code ${failed.exitCode ?: 'unknown'}" :
+                    "no VHD appeared in the SCVMM library under ${tgtFolder}"
+        }
+        reason.length() > 500 ? reason.take(500) + '...' : reason
     }
 
     def createServer(opts) {
