@@ -432,6 +432,44 @@ class ScvmmApiServiceDiskAndImageSpec extends ScvmmSpec {
         0 * fileCopyService._
     }
 
+    def "insertContainerImage uses the imported VHD when the command succeeds with #why"() {
+        // The Morpheus agent reports error '' (not null) on success; that used to fail every agent-routed upload.
+        given:
+        respond(['Import-SCLibraryPhysicalResource': { String c -> new TaskResult(success: true, exitCode: '0', data: '[{"ID":"vhd-new"}]', error: error) },
+                 'Get-ChildItem'                    : TaskResults.raw('C:\\morpheus\\images\\ubuntu_22_04\\img.vhdx'),
+                 'Remove-Item'                      : TaskResults.raw(''),
+                 'Get-SCVirtualHardDisk'            : TaskResults.raw('')])
+
+        when:
+        def rtn = svc.insertContainerImage(imageOpts())
+
+        then:
+        rtn.success
+        rtn.imageId == 'vhd-new'
+        !scripts.any { it.contains('Copy-Item') }
+        scripts.any { it.contains('Remove-Item -LiteralPath "C:\\morpheus\\images\\ubuntu_22_04"') }
+
+        where:
+        why                         | error
+        'an empty error (agent)'    | ''
+        'warnings on stderr'        | 'WARNING: library refresh is pending'
+    }
+
+    def "insertContainerImage falls back to Copy-Item when the import succeeds but no library VHD appears"() {
+        given:
+        respond(['Import-SCLibraryPhysicalResource': TaskResults.json([]),
+                 'Copy-Item'                        : TaskResults.json([[ID: 'vhd-copied']]),
+                 'Get-ChildItem'                    : TaskResults.raw('C:\\morpheus\\images\\ubuntu_22_04\\img.vhdx'),
+                 'Remove-Item'                      : TaskResults.raw(''),
+                 'Get-SCVirtualHardDisk'            : TaskResults.raw('')])
+
+        when:
+        def rtn = svc.insertContainerImage(imageOpts())
+
+        then:
+        rtn.imageId == 'vhd-copied'
+    }
+
     def "insertContainerImage falls back to Copy-Item when the library import reports an error"() {
         given:
         respond(['Import-SCLibraryPhysicalResource': { String c -> new TaskResult(success: false, exitCode: '1', data: '[]', error: 'import failed') },

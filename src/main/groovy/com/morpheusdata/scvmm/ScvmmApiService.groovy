@@ -146,20 +146,19 @@ class ScvmmApiService {
                 commands << "\$ignore = Import-SCLibraryPhysicalResource -SourcePath \"$sourcePath\" -SharePath \"$tgtFolder\" -OverwriteExistingFiles -VMMServer localhost"
                 commands << "Get-SCVirtualHardDisk | where {\$_.SharePath -like \"${tgtFolder}\\*\"} | Select ID"
                 def importRes = wrapExecuteCommand(generateCommandString(commands.join(";")), opts)
-                rtn.imageId = importRes.data?.getAt(0)?.ID
+                rtn.imageId = libraryImportSucceeded(importRes) ? firstId(importRes) : null
 
-                if (importRes.error != null) {
-                    log.info("Import-SCLibraryPhysicalResource failed for error: ${importRes?.error}. Trying with Copy-Item")
+                if (!rtn.imageId) {
+                    log.info("Import-SCLibraryPhysicalResource did not produce a library VHD (${describeResult(importRes)}). Trying with Copy-Item")
                     def copyCommands = []
                     copyCommands << "\$ignore = Copy-Item \"$sourcePath\" \"$tgtFolder\""
                     copyCommands << "\$ignore = Get-SCLibraryShare -VMMServer localhost | Read-SCLibraryShare"
                     copyCommands << "Get-SCVirtualHardDisk | where {\$_.SharePath -like \"${tgtFolder}\\*\"} | Select ID"
                     def copyResult = wrapExecuteCommand(generateCommandString(copyCommands.join(";")), opts)
-                    if (copyResult.error != null) {
-                        log.error("Error in Copy-Item: ${copyResult.error}")
+                    rtn.imageId = libraryImportSucceeded(copyResult) ? firstId(copyResult) : null
+                    if (!rtn.imageId) {
+                        log.error("Error in Copy-Item: ${describeResult(copyResult)}")
                         out.success = false
-                    } else {
-                        rtn.imageId = copyResult.data?.getAt(0)?.ID
                     }
                 }
 
@@ -176,6 +175,24 @@ class ScvmmApiService {
         }
 
         return rtn
+    }
+
+    /**
+     * A library import/copy worked when the command reports success. The error text is not used: commands run through
+     * the Morpheus agent report an empty (non-null) error on success, and harmless stderr must not fail an import
+     * that produced the VHD.
+     */
+    protected static boolean libraryImportSucceeded(result) {
+        result != null && result.success == true && (result.exitCode == null || result.exitCode.toString() == '0')
+    }
+
+    protected static firstId(result) {
+        def data = result?.data
+        data instanceof List && data ? data.first()?.ID : null
+    }
+
+    protected static String describeResult(result) {
+        "success=${result?.success}, exitCode=${result?.exitCode}, error=${result?.error?.toString()?.trim() ?: 'none'}"
     }
 
     def createServer(opts) {
