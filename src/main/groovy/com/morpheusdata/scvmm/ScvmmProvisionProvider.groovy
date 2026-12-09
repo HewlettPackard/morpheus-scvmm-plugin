@@ -3121,10 +3121,11 @@ class ScvmmProvisionProvider extends AbstractProvisionProvider implements Worklo
 								sizeMb: diskSize
 						]
 						log.info("resizeContainer - volumePath: ${volumePath} - diskSpec: ${diskSpec}")
+                        // Build the model first so invalid input fails before a disk is created in SCVMM
+                        def newVolume = buildStorageVolume(computeServer, volumeAdd, diskCounter)
 						def diskResults = apiService.createAndAttachDisk(scvmmOpts, diskSpec, true)
 						log.info("create disk: ${diskResults.success}")
                         if (diskResults.success == true) {
-                            def newVolume = buildStorageVolume(computeServer, volumeAdd, diskCounter)
                             if (volumePath) {
                                 newVolume.volumePath = volumePath
                             }
@@ -3628,8 +3629,9 @@ class ScvmmProvisionProvider extends AbstractProvisionProvider implements Worklo
                 refId: computeServer.cloud.id,
                 regionCode: computeServer.region?.regionCode,
                 account: computeServer.account,
-                maxStorage: volumeAdd.maxStorage?.toLong(),
-                maxIOPS: volumeAdd.maxIOPS?.toInteger(),
+                // The server Reconfigure form posts unset numeric fields as "" rather than null
+                maxStorage: volumeAdd.maxStorage ? volumeAdd.maxStorage.toLong() : null,
+                maxIOPS: volumeAdd.maxIOPS ? volumeAdd.maxIOPS.toInteger() : null,
                 name: volumeAdd.name,
                 displayOrder: newCounter,
                 status: 'provisioned',
