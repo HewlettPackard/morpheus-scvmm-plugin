@@ -6,6 +6,8 @@ import com.bertramlabs.plugins.karman.CloudFile
 import com.morpheusdata.core.MorpheusContext
 import com.morpheusdata.core.data.DataQuery
 import com.morpheusdata.core.util.ComputeUtility
+import com.morpheusdata.scvmm.clone.CloneNicPlanner
+import com.morpheusdata.scvmm.clone.CloneWizardReconciler
 import com.morpheusdata.model.Cloud
 import com.morpheusdata.model.ComputeServer
 import com.morpheusdata.scvmm.logging.LogInterface
@@ -21,7 +23,42 @@ class ScvmmApiService {
     }
     static defaultRoot = 'C:\\morpheus'
 
+    /**
+     * Resolves the SCVMM controller {@link ComputeServer} from {@code opts}, lazily loading it by
+     * {@code opts.controllerServerId} when {@code opts.controllerServer} is not already populated.
+     *
+     * @param opts command options map (may contain {@code controllerServer} or {@code controllerServerId})
+     * @return the resolved controller {@link ComputeServer}, or {@code null} if unavailable
+     */
+    protected ComputeServer resolveControllerServer(opts) {
+        if (!(opts instanceof Map)) {
+            return null
+        }
+        if (opts.controllerServer == null && opts.controllerServerId != null) {
+            loadControllerServer(opts)
+        }
+        if (opts.controllerServer instanceof ComputeServer) {
+            return (ComputeServer) opts.controllerServer
+        }
+        return null
+    }
+
     def executeCommand(command, opts) {
+        ComputeServer controllerServer = resolveControllerServer(opts)
+        if (controllerServer?.id && controllerServer.agentInstalled == true) {
+            return morpheusContext.executeCommandOnServer(
+                    controllerServer,
+                    command?.toString(),
+                    null,
+                    opts.sshUsername?.toString(),
+                    opts.sshPassword?.toString(),
+                    null,
+                    null,
+                    null,
+                    null,
+                    false
+            ).blockingGet()
+        }
         def winrmPort = opts.sshPort && opts.sshPort != 22 ? opts.sshPort : 5985
         def output = morpheusContext.executeWindowsCommand(opts.sshHost, winrmPort?.toInteger(), opts.sshUsername, opts.sshPassword, command, null, false).blockingGet()
         return output
@@ -378,7 +415,7 @@ class ScvmmApiService {
             def out = wrapExecuteCommand(generateCommandString("""\$vm = Get-SCVirtualMachine -VMMServer localhost -ID \"${externalId}\";
 \$report = @()
 if(\$vm) { 
-	\$networkAdapters = Get-SCVirtualNetworkAdapter -VMMServer localhost -VM \$vm | where { \$_.Enabled -eq \$true }; 
+	\$networkAdapters = Get-SCVirtualNetworkAdapter -VMMServer localhost -VM \$vm | where { \$_.Enabled -eq \$true } | Sort-Object SlotId; 
 	
 	\$data = New-Object PSObject -property @{
 		ID=\$vm.ID
@@ -394,12 +431,6 @@ if(\$vm) {
 		NetworkAdapters=@()
 	}
 	foreach (\$na in \$networkAdapters) {
-		foreach (\$ip in \$na.IPv4Addresses) {
-			if([string]::IsNullOrEmpty(\$data.ipAddress)) {
-				\$data.ipAddress = \$ip
-				\$data.internalIp = \$ip
-			}
-		}
 		\$nic = New-Object PSObject -property @{
 			ID               = \$na.ID
 			Name             = \$na.Name
@@ -427,6 +458,7 @@ if(\$vm) {
             if (out.success) {
                 def serverData = out.data?.size() > 0 ? out.data.first() : null
                 if (!serverData?.Error) {
+                    applyPrimaryAdapterIp(serverData as Map)
                     rtn.server = serverData
                     rtn.success = out.success
                 } else {
@@ -1306,26 +1338,64 @@ Get-SCLogicalNetwork -VMMServer localhost -Cloud \$cloud | Select ID,Name"""
                 log.debug("listNetworks: ${out}")
                 if (out.success && out.exitCode == '0' && out.data?.size() > 0) {
                     def logicalNetworks = out.data
+                    // One entry per VLAN of every "No isolation" VM network, falling back to the VM network itself
+                    // (no subnet/VLAN) for untagged (VLAN 0) or site-less networks.
                     command = generateCommandString("""\$report = @()
-\$logicalNetworks = Get-SCLogicalNetworkDefinition -VMMServer localhost | where {\$_.IsolationType -eq "None"} | Sort-Object -Property ID | Select-Object -Skip $offset -First $pageSize
-foreach (\$logicalNetwork in \$logicalNetworks) {
-    if (-not \$logicalNetwork -or -not \$logicalNetwork.LogicalNetwork) { continue }
-    \$network = Get-SCVMNetwork -VMMServer localhost -LogicalNetwork \$logicalNetwork.LogicalNetwork
-    if (-not \$network) { continue }
-    \$subnets = \$logicalNetwork.SubnetVLans | where { \$_.IsVlanEnabled -eq \$true }
-    if (-not \$subnets) { continue }
-    foreach (\$vlan in \$subnets) {
-        if (-not \$vlan.Subnet -or -not \$vlan.VLanId) { continue }
+\$vmnetworks = Get-SCVMNetwork -VMMServer localhost | where { \$_.IsolationType -eq "NoIsolation" } | Sort-Object -Property ID | Select-Object -Skip $offset -First $pageSize
 
-        \$data = New-Object PSObject -Property @{
-            ID               = "\$(\$network.ID)-\$(\$vlan.VLanId)"
-            Name             = "\$(\$vlan.VLanId)-\$(\$logicalNetwork.LogicalNetwork.Name)"
-            NetworkName      = \$logicalNetwork.Name
-            LogicalNetworkID = \$logicalNetwork.LogicalNetwork.ID
-            Subnet           = \$vlan.Subnet
-            VLanID           = \$vlan.VLanId
+foreach (\$vmnetwork in \$vmnetworks) {
+    \$logicalNetwork = \$vmnetwork.LogicalNetwork
+    \$added = \$false
+
+    # Case 1: VMSubnet and VLANs exist
+    if (\$vmnetwork.VMSubnet -and \$vmnetwork.VMSubnet.SubnetVLans) {
+        \$subnets = \$vmnetwork.VMSubnet.SubnetVLans | where { \$_.IsVlanEnabled -eq \$true }
+        foreach (\$vlan in \$subnets) {
+            \$data = New-Object PSObject -property @{
+                ID = \$vmnetwork.ID.ToString() + "-" + \$vlan.VLanId
+                Name = \$vlan.VLanId.ToString() + "-" + \$logicalNetwork.Name
+                NetworkName = \$logicalNetwork.Name
+                LogicalNetworkID = \$logicalNetwork.ID
+                Subnet = \$vlan.Subnet
+                VLanID = \$vlan.VLanId
+            }
+            \$report += \$data
+            \$added = \$true
         }
-        \$report += \$data
+    }
+
+    # Case 2: No VMSubnet, but VLAN-enabled logical network definitions exist
+    if (-not \$added -and \$logicalNetwork) {
+        \$logicalNetworkDefs = Get-SCLogicalNetworkDefinition -VMMServer localhost -LogicalNetwork \$logicalNetwork | where { \$_.IsolationType -eq "None" }
+        \$defAdded = \$false
+        foreach (\$logicalNetworkDef in \$logicalNetworkDefs) {
+            \$subnets = \$logicalNetworkDef.SubnetVLans | where { \$_.IsVlanEnabled -eq \$true }
+            foreach (\$vlan in \$subnets) {
+                \$data = New-Object PSObject -property @{
+                    ID = \$vmnetwork.ID.ToString() + "-" + \$vlan.VLanId
+                    Name = \$vlan.VLanId.ToString() + "-" + \$logicalNetwork.Name
+                    NetworkName = \$logicalNetworkDef.Name
+                    LogicalNetworkID = \$logicalNetwork.ID
+                    Subnet = \$vlan.Subnet
+                    VLanID = \$vlan.VLanId
+                }
+                \$report += \$data
+                \$defAdded = \$true
+            }
+        }
+
+        # Case 3: No VLAN-enabled subnets or sites (e.g. untagged VLAN 0): the VM network itself
+        if (-not \$defAdded) {
+            \$data = New-Object PSObject -property @{
+                ID = \$vmnetwork.ID.ToString()
+                Name = \$logicalNetwork.Name
+                NetworkName = \$logicalNetwork.Name
+                LogicalNetworkID = \$logicalNetwork.ID
+                Subnet = \$null
+                VLanID = \$null
+            }
+            \$report += \$data
+        }
     }
 }
 \$report""")
@@ -1358,6 +1428,8 @@ foreach (\$logicalNetwork in \$logicalNetworks) {
                 fetch(currentOffset)
                 currentOffset += pageSize
             }
+            // Several sites of one logical network can carry the same VLAN; keep one network per ID.
+            rtn.networks = rtn.networks.unique(false) { it.ID }
         } catch (ex) {
             rtn.success = false
             rtn.msg = "Error syncing isolation networks list from SCVMM Host"
@@ -1954,6 +2026,36 @@ Status=\$job.Status.toString()
         return rtn
     }
 
+    /**
+     * The server IP must come from the slot 0 adapter: a pool or static address on a secondary NIC is reported
+     * by SCVMM straight away, long before the DHCP lease on slot 0, and would otherwise be taken as the primary
+     * IP. Sets {@code ipAddress}/{@code internalIp} from slot 0 (or the first adapter with an IPv4 when there is
+     * no slot 0) and {@code firstIpv4Address} to the first IPv4 on any adapter, in slot order.
+     */
+    static void applyPrimaryAdapterIp(Map serverData) {
+        List<Map> adapters = serverData?.NetworkAdapters ?: []
+        if (!adapters) {
+            return
+        }
+        adapters = adapters.sort(false) { it.SlotId != null ? it.SlotId as Integer : Integer.MAX_VALUE }
+        String firstIpv4Address = null
+        for (Map adapter in adapters) {
+            def ips = normalizeAddresses(adapter.IPv4Addresses)
+            if (ips) {
+                firstIpv4Address = ips.first()
+                break
+            }
+        }
+        Map slot0 = adapters.find { it.SlotId == 0 }
+        String primaryIp = slot0 ? normalizeAddresses(slot0.IPv4Addresses)?.find { it } : firstIpv4Address
+        serverData.ipAddress = primaryIp ?: ''
+        serverData.internalIp = primaryIp ?: ''
+        serverData.firstIpv4Address = firstIpv4Address ?: ''
+    }
+
+    /** Polls to wait for the slot 0 IP before accepting an IP from another adapter. */
+    static final int PRIMARY_IP_GRACE_ATTEMPTS = 60
+
     def checkServerReady(opts, vmId) {
         def rtn = [success: false]
         try {
@@ -1974,13 +2076,18 @@ Status=\$job.Status.toString()
                 if (serverDetail.success == true && serverDetail.server) {
                     def scvmmIp = serverDetail.server?.internalIp
                     def ipAddress = scvmmIp ?: server?.externalIp
+                    def firstIpv4Address = serverDetail.server?.firstIpv4Address
+                    if (!ipAddress && firstIpv4Address && (!waitForIp || attempts >= PRIMARY_IP_GRACE_ATTEMPTS)) {
+                        log.info("checkServerReady: ${vmId} slot 0 adapter has no IPv4 after ${attempts} attempts; using ${firstIpv4Address} from another adapter")
+                        ipAddress = firstIpv4Address
+                    }
                     def adapterSummary = describeAdapters(serverDetail.server?.NetworkAdapters)
                     if (ipAddress) {
-                        log.debug("checkServerReady: ${vmId} ip ${ipAddress} found via ${scvmmIp ? 'SCVMM adapter' : 'Morpheus externalIp'}; adapters=${adapterSummary}")
+                        log.debug("checkServerReady: ${vmId} ip ${ipAddress} found via ${scvmmIp ? 'SCVMM slot 0 adapter' : (ipAddress == firstIpv4Address ? 'another SCVMM adapter' : 'Morpheus externalIp')}; adapters=${adapterSummary}")
                         server.internalIp = ipAddress
                     } else {
-                        def waitMsg = "checkServerReady: ${vmId} (${server?.name}) attempt ${attempts + 1}/300 - waiting for SCVMM to report a guest IPv4 " +
-                                "on any enabled adapter (reported via Hyper-V integration services); state=${serverDetail.server?.VirtualMachineState}, " +
+                        def waitMsg = "checkServerReady: ${vmId} (${server?.name}) attempt ${attempts + 1}/300 - waiting for SCVMM to report a guest IPv4 on the slot 0 adapter " +
+                                "(reported via Hyper-V integration services); state=${serverDetail.server?.VirtualMachineState}, " +
                                 "status=${serverDetail.server?.Status}, morpheus externalIp=${server?.externalIp ?: 'none'}, adapters=${adapterSummary}"
                         // Surface progress at INFO roughly once a minute without flooding the log
                         if (attempts % 12 == 0) {
@@ -2612,6 +2719,86 @@ For (\$i=0; \$i -le 10; \$i++) {
         return rtn
     }
 
+    /**
+     * MORPH-20363: applies a {@link CloneNicPlanner} plan to a clone that exists and is
+     * still powered off: removes the copies the clone request dropped (located by slot on the clone) and creates
+     * the NICs it added, binding an SCVMM pool NIC to the address core leased for it. A NIC SCVMM refuses is
+     * reported in failedAdds rather than failing the clone; a copy that can't be removed is a warning.
+     * @return [success, bound: [request index: clone adapter ID], adapters (the clone's adapters in slot order),
+     *         failedAdds: [[index, error]], warnings, error]
+     */
+    Map applyCloneNicPlan(Map opts, String cloneVmId, Map plan) {
+        Map rtn = [success: false, bound: [:], adapters: [], failedAdds: [], warnings: [], error: null]
+        def current = getServerDetails(opts, cloneVmId)
+        if (current?.success != true) {
+            rtn.error = "Unable to read the clone's network adapters${current?.error ? ': ' + current.error : ''}".toString()
+            log.error("applyCloneNicPlan: ${rtn.error}")
+            return rtn
+        }
+        def removes = plan?.removes ?: []
+        def adds = plan?.adds ?: []
+        // The clone's copies keep the source's slots, so a copied adapter is found by the slot it was planned on
+        Map bySlot = cloneAdapters(current).collectEntries { [(CloneNicPlanner.slotNumber(it.SlotId)): it] }
+        for (Map update in (plan?.updates ?: [])) {
+            def adapter = bySlot[update.slotId as Integer]
+            if (adapter?.ID) {
+                rtn.bound[update.index as Integer] = adapter.ID.toString()
+            }
+        }
+        if (removes) {
+            for (Map remove in removes) {
+                def adapter = bySlot[remove.slotId as Integer]
+                def result = adapter ? removeNetworkInterface(opts, cloneVmId, [adapterId: adapter.ID]) : [success: false, error: "no adapter in slot ${remove.slotId}"]
+                log.info("applyCloneNicPlan: removed clone copy of source adapter ${remove.adapterId} (slot ${remove.slotId}): ${result?.success}")
+                if (result?.success != true) {
+                    rtn.warnings << "A network adapter removed from the clone request (slot ${remove.slotId}) is still attached to the VM, disconnected: ${result?.error ?: 'SCVMM did not confirm the removal'}. Remove it from the VM in SCVMM.".toString()
+                }
+            }
+        }
+        for (Map add in adds) {
+            Map nic = add.nic as Map
+            def added = addNetworkInterface(opts, cloneVmId, [networkExternalId: nic.networkExternalId, subnetExternalId: nic.subnetExternalId,
+                                                               vlanEnabled: nic.vlanEnabled, vlanId: nic.vlanId])
+            if (added?.success != true) {
+                log.warn("applyCloneNicPlan: unable to add network interface ${add.index} on ${nic.networkExternalId}: ${added?.error}")
+                rtn.failedAdds << [index: add.index, error: added?.error ?: 'SCVMM did not create the network adapter']
+                continue
+            }
+            if (nic.poolBound) {
+                def bound = updateNetworkInterface(opts, cloneVmId, [adapterId: added.adapterId, macAddress: added.macAddress, networkExternalId: nic.networkExternalId,
+                                                                     subnetExternalId: nic.subnetExternalId, vlanEnabled: nic.vlanEnabled, vlanId: nic.vlanId,
+                                                                     ipv4AddressType: 'Static', ipAddress: nic.ipAddress, poolExternalId: nic.poolExternalId])
+                if (bound?.success != true) {
+                    log.warn("applyCloneNicPlan: unable to bind ${nic.ipAddress} to added adapter ${added.adapterId}: ${bound?.error}; removing it")
+                    def rollback = removeNetworkInterface(opts, cloneVmId, [adapterId: added.adapterId, macAddress: added.macAddress])
+                    if (rollback?.success != true) {
+                        rtn.warnings << "A network adapter that could not get its address ${nic.ipAddress} is still attached to the VM: ${rollback?.error ?: 'SCVMM did not confirm the removal'}. Remove it from the VM in SCVMM.".toString()
+                    }
+                    rtn.failedAdds << [index: add.index, error: "unable to assign ${nic.ipAddress}: ${bound?.error ?: 'unknown error'}".toString()]
+                    continue
+                }
+            }
+            rtn.bound[add.index as Integer] = added.adapterId?.toString()
+        }
+        if (removes || adds) {
+            current = getServerDetails(opts, cloneVmId)
+            if (current?.success != true) {
+                rtn.error = "Unable to read the clone's network adapters${current?.error ? ': ' + current.error : ''}".toString()
+                log.error("applyCloneNicPlan: ${rtn.error}")
+                return rtn
+            }
+        }
+        rtn.adapters = cloneAdapters(current)
+        rtn.success = true
+        return rtn
+    }
+
+    private static List<Map> cloneAdapters(Map serverDetails) {
+        def adapters = serverDetails?.server?.NetworkAdapters
+        List<Map> list = adapters == null ? [] : (adapters instanceof Map ? [adapters] : adapters as List) as List<Map>
+        return list.sort(false) { a, b -> CloneNicPlanner.slotNumber(a.SlotId) <=> CloneNicPlanner.slotNumber(b.SlotId) }
+    }
+
     def cleanData(data, ignoreString = null) {
         def rtn = ''
         if(data){
@@ -3210,21 +3397,13 @@ For (\$i=0; \$i -le 10; \$i++) {
         } else {
             //Clone request
             def virtualNetworkGuid = UUID.randomUUID().toString()
-            commands << "\$VM = Get-SCVirtualMachine -VMMServer localhost -ID \"${cloneVMId}\""
-            commands << "if (\$VMNetwork.VMSubnet) { if (\$VMNetwork.VMSubnet -is [Array] -or \$VMNetwork.VMSubnet -is [System.Collections.Generic.List[Microsoft.SystemCenter.VirtualMachineManager.VMSubnet]]) { \$VMSubnet = \$VMNetwork.VMSubnet[0]; } else { \$VMSubnet = \$VMNetwork.VMSubnet } }"
-            commands << "\$VirtualNetworkAdapter = Get-SCVirtualNetworkAdapter -VMMServer localhost -VM \$VM"
-            commands << "\$VirtualNetwork = Get-SCVirtualNetwork -VMMServer localhost -Name \$VirtualNetworkAdapter.VirtualNetwork | Select-Object -first 1"
-            def ipConfig = ""
-            if (doStatic) {
-                ipConfig = "-IPv4AddressType Static -IPv4Address \"${ipAddress}\""
-            } else {
-                ipConfig = "-IPv4AddressType Dynamic"
+            // MORPH-20363: the clone copies every source adapter; each one is set to its own request entry (or
+            // disconnected when the wizard dropped it) in the clone's job, per the plan built from the source.
+            if (!opts.clonePlans?.network) {
+                throw new IllegalArgumentException("Clone of ${cloneVMId} has no network adapter plan")
             }
-            commands << "if (\$VMSubnet) {"
-            commands << "Set-SCVirtualNetworkAdapter -VirtualNetworkAdapter \$VirtualNetworkAdapter -VMNetwork \$VMNetwork -VMSubnet \$VMSubnet ${vlanEnabled ? "-VLanEnabled \$true" : ""} ${vlanEnabled ? "-VLanID ${vlanId}" : ''} -VirtualNetwork \$VirtualNetwork -MACAddressType Dynamic ${ipConfig} -IPv6AddressType Dynamic -NoPortClassification -EnableVMNetworkOptimization \$false -EnableMACAddressSpoofing \$false -JobGroup $virtualNetworkGuid"
-            commands << "} else {"
-            commands << "Set-SCVirtualNetworkAdapter -VirtualNetworkAdapter \$VirtualNetworkAdapter -VMNetwork \$VMNetwork ${vlanEnabled ? "-VLanEnabled \$true" : ""} ${vlanEnabled ? "-VLanID ${vlanId}" : ''} -VirtualNetwork \$VirtualNetwork -MACAddressType Dynamic ${ipConfig} -IPv6AddressType Dynamic -NoPortClassification -EnableVMNetworkOptimization \$false -EnableMACAddressSpoofing \$false -JobGroup $virtualNetworkGuid"
-            commands << "}"
+            commands << "\$VM = Get-SCVirtualMachine -VMMServer localhost -ID \"${cloneVMId}\""
+            commands.addAll(CloneWizardReconciler.forScvmm().cloneJobCommands(opts.clonePlans as Map, virtualNetworkGuid))
             if (hostExternalId) {
                 commands << "\$vmHost = Get-SCVMHost -ID \"$hostExternalId\""
                 def newVMString
@@ -3321,20 +3500,7 @@ For (\$i=0; \$i -le 10; \$i++) {
     }
 
     def getScvmmZoneOpts(MorpheusContext context, Cloud cloud) {
-        def cloudConfig = cloud.getConfigMap()
-        def keyPair = context.services.keyPair.find(new DataQuery().withFilter("accountId", cloud?.account?.id))
-        return [
-                account      : cloud.account,
-                zoneConfig   : cloudConfig,
-                zone         : cloud,
-                zoneId       : cloud?.id,
-                publicKey    : keyPair?.publicKey,
-                privateKey   : keyPair?.privateKey,
-                //controllerServer       : controllerServer,
-                rootSharePath: cloudConfig['libraryShare'],
-                regionCode   : cloud.regionCode
-        ]
-        //baseBoxProvisionService: scvmmProvisionService]
+        return getScvmmCloudOpts(context, cloud, null)
     }
 
     def getScvmmCloudOpts(MorpheusContext context, Cloud cloud, controllerServer) {
@@ -3375,24 +3541,25 @@ For (\$i=0; \$i -le 10; \$i++) {
         def out = executeCommand(command, opts)
 
         if (out.data) {
-            def payload = out.data
-            if (!out.data.startsWith('[')) {
-                payload = "[${out.data}]"
-            }
+            def payload = out.data.toString().trim()
+            if (payload) {
+                if (!payload.startsWith('[')) {
+                    payload = "[${payload}]"
+                }
 
-            log.debug "Received: ${JsonOutput.prettyPrint(payload)}"
-            
-            out.data = new groovy.json.JsonSlurper().parseText(payload)
+                log.debug "Received: ${JsonOutput.prettyPrint(payload)}"
+
+                out.data = new groovy.json.JsonSlurper().parseText(payload)
+            } else {
+                out.data = ''
+            }
         }
         out
     }
 
     def loadControllerServer(opts) {
-        /*if (opts.controllerServerId && opts.scvmmProvisionService) {
-            opts.controllerServer = opts.scvmmProvisionService.loadControllerServer(opts.controllerServerId)
-        }*/
-        if (opts.controllerServerId) {
-            opts.controllerServer = morpheusContext.services.computeServer.get(opts.controllerServerId)
+        if (opts?.controllerServerId) {
+            opts.controllerServer = morpheusContext?.services?.computeServer?.get(opts.controllerServerId)
         }
     }
 
