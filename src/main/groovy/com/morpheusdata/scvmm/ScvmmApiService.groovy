@@ -43,7 +43,56 @@ class ScvmmApiService {
         return null
     }
 
+    /**
+     * Longest command sent to the controller in a single call. Morpheus core switches long commands to its own
+     * temp-file path above 2000 (agent) / 2500 (WinRM) characters, and its WinRM fallback to the Ruby client
+     * receives a truncated script when that path fails part-way, so longer scripts are staged by the plugin.
+     */
+    static final int MAX_INLINE_COMMAND_LENGTH = 1900
+    /** Base64 characters per staging call; a multiple of 4 so every chunk is independently valid. */
+    static final int STAGED_CHUNK_LENGTH = 1700
+    static final String STAGING_DIR = 'C:\\Windows\\Temp'
+    static final String SOURCE_DISK_MISSING_MESSAGE = 'The source disk for this image is missing from the SCVMM library'
+
     def executeCommand(command, opts) {
+        String commandText = command?.toString()
+        if (commandText != null && commandText.length() > MAX_INLINE_COMMAND_LENGTH) {
+            return executeStagedCommand(commandText, opts)
+        }
+        return executeControllerCommand(commandText, opts)
+    }
+
+    /**
+     * Runs a long script as a sequence of short calls: base64 chunks are appended to a temp file on the
+     * controller, then a short command decodes it and dot-sources it, so it runs in the same scope (and with the
+     * same exit-code/stdout semantics) as an inline command. No call exceeds {@link #MAX_INLINE_COMMAND_LENGTH}.
+     */
+    protected executeStagedCommand(String command, opts) {
+        String encoded = command.getBytes('UTF-8').encodeBase64().toString()
+        String stagingFile = "${STAGING_DIR}\\morpheus-scvmm-${UUID.randomUUID()}.b64"
+        for (int offset = 0; offset < encoded.length(); offset += STAGED_CHUNK_LENGTH) {
+            String chunk = encoded.substring(offset, Math.min(encoded.length(), offset + STAGED_CHUNK_LENGTH))
+            def out = executeControllerCommand("[System.IO.File]::AppendAllText('${stagingFile}','${chunk}')", opts)
+            if (!commandSucceeded(out)) {
+                log.warn("Staging ${command.length()}-character command on ${opts?.sshHost ?: 'unknown host'} failed: " +
+                        "success=${out?.success} exitCode=${out?.exitCode} error=${out?.error?.toString()?.take(2000)}")
+                executeControllerCommand("Remove-Item -LiteralPath '${stagingFile}' -Force -ErrorAction SilentlyContinue", opts)
+                return out
+            }
+        }
+        String run = "\$morpheusStagedFile='${stagingFile}'; " +
+                "try { \$morpheusStagedScript=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(" +
+                "[System.IO.File]::ReadAllText(\$morpheusStagedFile))) } " +
+                "finally { Remove-Item -LiteralPath \$morpheusStagedFile -Force -ErrorAction SilentlyContinue }; " +
+                ". ([ScriptBlock]::Create(\$morpheusStagedScript))"
+        return executeControllerCommand(run, opts)
+    }
+
+    protected static boolean commandSucceeded(out) {
+        out != null && out.success == true && (out.exitCode == null || out.exitCode.toString() == '0')
+    }
+
+    protected executeControllerCommand(String command, opts) {
         ComputeServer controllerServer = resolveControllerServer(opts)
         if (controllerServer?.id && controllerServer.agentInstalled == true) {
             return morpheusContext.executeCommandOnServer(
@@ -115,7 +164,7 @@ class ScvmmApiService {
         def rootSharePath = opts.rootSharePath ?: getRootSharePath(opts)
         def tgtFolder = "${rootSharePath}\\images\\$imageFolderName"
         def tgtFullPath = "${tgtFolder}\\$imageName.$imageType"
-        def out = wrapExecuteCommand(generateCommandString("Get-SCVirtualHardDisk -VMMServer localhost | where {\$_.SharePath -like \"${tgtFolder}\\*\"} | Select ID"), opts)
+        def out = wrapExecuteCommand(generateCommandString("Get-SCVirtualHardDisk -VMMServer localhost | where {\$_.SharePath -like \"${tgtFolder}\\*\" -and \$_.State -ne 'Missing'} | Select ID"), opts)
 
         if (!out.success) {
             throw new Exception("Error in getting Get-SCVirtualHardDisk")
@@ -144,7 +193,7 @@ class ScvmmApiService {
 
                 def commands = []
                 commands << "\$ignore = Import-SCLibraryPhysicalResource -SourcePath \"$sourcePath\" -SharePath \"$tgtFolder\" -OverwriteExistingFiles -VMMServer localhost"
-                commands << "Get-SCVirtualHardDisk | where {\$_.SharePath -like \"${tgtFolder}\\*\"} | Select ID"
+                commands << "Get-SCVirtualHardDisk | where {\$_.SharePath -like \"${tgtFolder}\\*\" -and \$_.State -ne 'Missing'} | Select ID"
                 def importRes = wrapExecuteCommand(generateCommandString(commands.join(";")), opts)
                 rtn.imageId = libraryImportSucceeded(importRes) ? firstId(importRes) : null
                 String importFailure = null
@@ -154,7 +203,7 @@ class ScvmmApiService {
                     def copyCommands = []
                     copyCommands << "\$ignore = Copy-Item \"$sourcePath\" \"$tgtFolder\""
                     copyCommands << "\$ignore = Get-SCLibraryShare -VMMServer localhost | Read-SCLibraryShare"
-                    copyCommands << "Get-SCVirtualHardDisk | where {\$_.SharePath -like \"${tgtFolder}\\*\"} | Select ID"
+                    copyCommands << "Get-SCVirtualHardDisk | where {\$_.SharePath -like \"${tgtFolder}\\*\" -and \$_.State -ne 'Missing'} | Select ID"
                     def copyResult = wrapExecuteCommand(generateCommandString(copyCommands.join(";")), opts)
                     rtn.imageId = libraryImportSucceeded(copyResult) ? firstId(copyResult) : null
                     if (!rtn.imageId) {
@@ -185,7 +234,7 @@ class ScvmmApiService {
      * that produced the VHD.
      */
     protected static boolean libraryImportSucceeded(result) {
-        result != null && result.success == true && (result.exitCode == null || result.exitCode.toString() == '0')
+        commandSucceeded(result)
     }
 
     protected static firstId(result) {
@@ -216,12 +265,12 @@ class ScvmmApiService {
 
         // failedDisks: requested data disks SCVMM could not add; diskWarnings: other non-fatal disk problems for the customer
         def rtn = [success: false, failedDisks: [], diskWarnings: []]
+        def removeTemplateCommands = []
         try {
             def createCommands
             def launchCommand
             def createData
             def cloudInitIsoPath
-            def removeTemplateCommands = []
 
             //these classes are not supposed to know our domain model or touch gorm - this needs to be out in the calling service
             ComputeServer server
@@ -264,7 +313,7 @@ class ScvmmApiService {
                 } else if (createData.error?.contains('which includes generation 1')) {
                     rtn.errorMsg = 'The virtual hard disk selected is not compatible with the template which include generation 1 virtual machine functionality.'
                 }
-                throw new Exception("Error in launching VM: ${rtn.errorMsg ?: createData.error}")
+                throw new Exception("Error in launching VM: ${rtn.errorMsg ?: cleanPowerShellError(createData.error) ?: "the command exited with code ${createData.exitCode ?: 'unknown'}"}")
             }
 
             server = morpheusContext.services.computeServer.get(opts.serverId)//ComputeServer.get(opts.serverId)
@@ -272,7 +321,7 @@ class ScvmmApiService {
 
             def newServerExternalId = createData.data && createData.data.size() == 1 && createData.data[0].ObjectType?.toString() == '1' ? createData.data[0].ID : null
             if (!newServerExternalId) {
-                throw new Exception("Failed to create VM with command: ${launchCommand}: ${createData.error}")
+                throw new Exception("Failed to create VM: ${cleanPowerShellError(createData.error) ?: 'SCVMM did not return the new virtual machine'}")
             }
             opts.externalId = newServerExternalId
             // Make sure we save the externalId ASAP
@@ -437,8 +486,24 @@ class ScvmmApiService {
             if (!rtn.errorMsg) {
                 rtn.errorMsg = e.message
             }
+            removeTemporaryTemplate(removeTemplateCommands, opts)
         }
         return rtn
+    }
+
+    /** Best effort: a failed create must not leave its temporary template and hardware profile in the library. */
+    protected void removeTemporaryTemplate(List removeTemplateCommands, opts) {
+        if (!removeTemplateCommands) {
+            return
+        }
+        try {
+            def out = wrapExecuteCommand(generateCommandString(removeTemplateCommands.join(';') + '@()'), opts)
+            if (!commandSucceeded(out)) {
+                log.warn("createServer - could not remove the temporary template/hardware profile: ${describeResult(out)}")
+            }
+        } catch (e) {
+            log.warn("createServer - could not remove the temporary template/hardware profile: ${e.message}")
+        }
     }
 
     def getServerDetails(opts, externalId) {
@@ -814,7 +879,7 @@ foreach (\$Template in \$VMTemplates) {
 	\$report += \$data
 }
 
-\$Disks = Get-SCVirtualHardDisk -VMMServer localhost
+\$Disks = Get-SCVirtualHardDisk -VMMServer localhost | where { \$_.State -ne 'Missing' }
 foreach (\$VHDconf in \$Disks) {
 	\$data = New-Object PSObject -property @{
 		ID=\$VHDconf.ID
@@ -3338,6 +3403,7 @@ For (\$i=0; \$i -le 10; \$i++) {
             } else {
                 // virtualImage is an SCVMM VHD - locate this and use to form a Temporary Template
                 commands << "\$VirtualHardDisk = Get-SCVirtualHardDisk -VMMServer localhost -ID \"${imageId}\""
+                commands << "if (-not \$VirtualHardDisk -or \$VirtualHardDisk.State -eq 'Missing') { Write-Error \"${SOURCE_DISK_MISSING_MESSAGE} (\$(\$VirtualHardDisk.Location))\"; Exit 29 }"
                 if (volumePath && !deployingToCloud) {
                     commands << "\$ignore = New-SCVirtualDiskDrive -VMMServer localhost ${generationNumber == '1' ? '-IDE' : '-SCSI'} -Bus 0 -LUN 0 -JobGroup $diskJobGuid -CreateDiffDisk \$false -VirtualHardDisk \$VirtualHardDisk -Path \"$volumePath\" -VolumeType BootAndSystem"
                 } else {
@@ -3415,6 +3481,7 @@ For (\$i=0; \$i -le 10; \$i++) {
                     commands << "\$ignore = Set-SCVMConfiguration -VMConfiguration \$virtualMachineConfiguration -VMHost \$vmHost"
                     commands << "\$ignore = Update-SCVMConfiguration -VMConfiguration \$virtualMachineConfiguration"
                     commands << "if (-not \$?) { Write-Error \"VM placement failed on host ${hostExternalId} (HighlyAvailable=${highlyAvailable}, VolumePath=${volumePath})\"; Exit 28 }"
+                    commands << "if (-not \$virtualMachineConfiguration.VMLocation) { Write-Error \"VM placement on host ${hostExternalId} assigned no storage location (VolumePath=${volumePath}). Check the host's placement paths and that the source disk is available in the SCVMM library.\"; Exit 30 }"
                     //Do Not map Additional volumes here - done later
                     def newVMString = "\$createdVm = New-SCVirtualMachine -Name \"$vmId\" -VMConfiguration \$virtualMachineConfiguration ${isSysprep ? "-AnswerFile \$AnswerFile" : ""} ${isTemplate ? "-HardwareProfile \$HardwareProfile" : ""} -JobGroup \"$diskJobGuid\" -StartAction \"TurnOnVMIfRunningWhenVSStopped\" -RunAsynchronously -StopAction \"SaveVM\""
                     newVMString = appendOSCustomization(newVMString, opts)
@@ -3568,6 +3635,11 @@ For (\$i=0; \$i -le 10; \$i++) {
         // log the target, not the whole opts map: it carries sshPassword and cloud config
         log.debug "Executing command on ${opts?.sshHost ?: 'unknown host'} (cloud ${opts?.zoneId ?: opts?.zone?.id ?: '?'}): ${command}"
         def out = executeCommand(command, opts)
+
+        if (out != null && !commandSucceeded(out)) {
+            log.warn("Command on ${opts?.sshHost ?: 'unknown host'} failed: success=${out.success} exitCode=${out.exitCode} " +
+                    "error=${cleanPowerShellError(out.error)?.take(4000) ?: 'none'} output=${out.output?.toString()?.take(2000)}")
+        }
 
         if (out.data) {
             def payload = out.data.toString().trim()

@@ -570,6 +570,17 @@ class ScvmmApiServiceListingsSpec extends Specification {
         rtn.templates*.ID == ['t1', 'vhd-1']
     }
 
+    def "listTemplates only lists library disks whose file is present"() {
+        given:
+        respondAll(TaskResults.json([]))
+
+        when:
+        svc.listTemplates(opts)
+
+        then:
+        scripts.any { it.contains("\$Disks = Get-SCVirtualHardDisk -VMMServer localhost | where { \$_.State -ne 'Missing' }") }
+    }
+
     def "listTemplates passes a template whose Disks contain null through unfiltered (filtering is TemplatesSync's job)"() {
         given:
         respondAll(TaskResults.json([VmmPayloads.template(Disks: [VmmPayloads.templateDisk(), null])]))

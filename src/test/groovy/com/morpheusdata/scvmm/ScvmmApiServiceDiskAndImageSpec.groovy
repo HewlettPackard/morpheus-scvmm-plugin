@@ -380,7 +380,7 @@ class ScvmmApiServiceDiskAndImageSpec extends ScvmmSpec {
 
         then:
         rtn == [success: true, imageExists: false, imageId: 'vhd-lib']
-        scripts == ['$FormatEnumerationLimit =-1; Get-SCVirtualHardDisk -VMMServer localhost | where {$_.SharePath -like "\\\\lib\\share\\images\\ubuntu_22_04\\*"} | Select ID | ConvertTo-Json -Depth 3']
+        scripts == ['$FormatEnumerationLimit =-1; Get-SCVirtualHardDisk -VMMServer localhost | where {$_.SharePath -like "\\\\lib\\share\\images\\ubuntu_22_04\\*" -and $_.State -ne \'Missing\'} | Select ID | ConvertTo-Json -Depth 3']
         0 * fileCopyService._
     }
 
