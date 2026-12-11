@@ -24,34 +24,13 @@ import java.util.regex.Pattern
  * Groovy gotcha: on a {@code Spy(ScvmmApiService)}, production closures that touch the private {@code log}
  * field fail with {@code MissingMethodException: getLog()} (e.g. the paging {@code fetch} closures in the
  * list* methods). For those, use a real {@code ScvmmApiService} and stub {@code context.executeWindowsCommand}.
- * <p>
- * Scripts that {@code ScvmmApiService#executeCommand} stages in chunks are reassembled here: chunk writes and
- * staging cleanup are acknowledged with an empty success, and the final run call is recorded and matched as the
- * original script, so specs can keep asserting on whole scripts.
  */
 class PsStub {
-
-    private static final Pattern STAGED_WRITE = ~/^\[System\.IO\.File\]::AppendAllText\('([^']+\.b64)','([A-Za-z0-9+\/=]*)'\)$/
-    private static final Pattern STAGED_RUN = ~/^[$]morpheusStagedFile='([^']+\.b64)';/
-    private static final Pattern STAGED_CLEANUP = ~/^Remove-Item -LiteralPath '[^']+\.b64'/
 
     static Closure capture(List<String> into, Map byCommand = [:], TaskResult fallback = TaskResults.ok()) {
         Map<Object, Object> responses = new LinkedHashMap(byCommand)
         Map<Object, Integer> cursors = [:]
-        Map<String, StringBuilder> staged = [:]
         return { String cmd, Map opts = [:] ->
-            def write = STAGED_WRITE.matcher(cmd ?: '')
-            if (write.find()) {
-                staged.computeIfAbsent(write.group(1)) { new StringBuilder() }.append(write.group(2))
-                return TaskResults.raw('')
-            }
-            if (STAGED_CLEANUP.matcher(cmd ?: '').find()) {
-                return TaskResults.raw('')
-            }
-            def run = STAGED_RUN.matcher(cmd ?: '')
-            if (run.find()) {
-                cmd = new String(staged.remove(run.group(1)).toString().decodeBase64(), 'UTF-8')
-            }
             into?.add(cmd)
             def key = responses.keySet().find { matches(it, cmd) }
             if (key == null) {

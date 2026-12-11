@@ -149,84 +149,6 @@ class ScvmmApiServiceExecuteCommandSpec extends ScvmmSpec {
         'agentInstalled is null'          | controller(agentInstalled: null)
     }
 
-    // ------------------------------------------------------------------ long-script staging
-
-    def "executeCommand sends a command of exactly MAX_INLINE_COMMAND_LENGTH characters inline"() {
-        given:
-        def command = 'x' * ScvmmApiService.MAX_INLINE_COMMAND_LENGTH
-
-        when:
-        svc.executeCommand(command, baseOpts())
-
-        then:
-        1 * context.executeWindowsCommand('scvmm.local', 5985, 'cloud-user', 'cloud-pass', command, null, false) >> Single.just(TaskResults.raw(''))
-        0 * context.executeWindowsCommand(*_)
-    }
-
-    def "executeCommand stages a long script in short chunks over WinRM and returns the result of running it"() {
-        given:
-        // non-ASCII content must survive chunking, which splits the base64 text rather than the script
-        def script = "\$FormatEnumerationLimit =-1; 'Ünïcødé VM' | Out-Null; " + ('Get-SCVirtualMachine -VMMServer localhost; ' * 120) + ' | ConvertTo-Json -Depth 5'
-        def sent = []
-        def runResult = TaskResults.raw('[{"ID":"vm-1"}]')
-
-        when:
-        def out = svc.executeCommand(script, baseOpts())
-
-        then:
-        (3.._) * context.executeWindowsCommand('scvmm.local', 5985, 'cloud-user', 'cloud-pass', _, null, false) >> { args ->
-            sent << (args[4] as String)
-            Single.just((args[4] as String).contains('[ScriptBlock]::Create') ? runResult : TaskResults.raw(''))
-        }
-        out.is(runResult)
-        sent.every { it.length() <= ScvmmApiService.MAX_INLINE_COMMAND_LENGTH }
-
-        and: 'every chunk is appended to the same staging file, which the final command decodes, removes and dot-sources'
-        def writes = sent.init()
-        def file = (writes[0] =~ /AppendAllText\('([^']+)'/)[0][1]
-        file ==~ /C:\\Windows\\Temp\\morpheus-scvmm-[0-9a-f-]{36}\.b64/
-        writes.every { it.startsWith("[System.IO.File]::AppendAllText('${file}','") }
-        def encoded = writes.collect { (it =~ /,'([^']*)'\)$/)[0][1] }.join('')
-        new String(encoded.decodeBase64(), 'UTF-8') == script
-        sent.last().contains("\$morpheusStagedFile='${file}'")
-        sent.last().contains('Remove-Item -LiteralPath $morpheusStagedFile')
-        sent.last().endsWith('. ([ScriptBlock]::Create($morpheusStagedScript))')
-    }
-
-    def "executeCommand stages long scripts through the agent when it is installed"() {
-        given:
-        def ctrl = controller()
-        def script = 'Get-SCVMHost; ' * 200
-
-        when:
-        svc.executeCommand(script, baseOpts(controllerServer: ctrl))
-
-        then:
-        (2.._) * context.executeCommandOnServer(ctrl, { it.length() <= ScvmmApiService.MAX_INLINE_COMMAND_LENGTH }, null, 'cloud-user', 'cloud-pass', null, null, null, null, false) >> Single.just(TaskResults.raw(''))
-        0 * context.executeWindowsCommand(*_)
-    }
-
-    def "executeCommand stops staging, removes the partial file and returns the failure when a chunk write fails"() {
-        given:
-        def script = 'Get-SCVMHost; ' * 400
-        def failure = TaskResults.fail('Access to the path is denied.', '', 1)
-        def sent = []
-
-        when:
-        def out = svc.executeCommand(script, baseOpts())
-
-        then:
-        3 * context.executeWindowsCommand(*_) >> { args ->
-            sent << (args[4] as String)
-            Single.just(sent.size() == 2 ? failure : TaskResults.raw(''))
-        }
-        out.is(failure)
-        sent[0].startsWith('[System.IO.File]::AppendAllText(')
-        sent[1].startsWith('[System.IO.File]::AppendAllText(')
-        sent[2].startsWith('Remove-Item -LiteralPath ')
-        !sent.any { it.contains('[ScriptBlock]::Create') }
-    }
-
     // ------------------------------------------------------------------ wrapExecuteCommand CRLF & whitespace
 
     @Unroll
@@ -249,20 +171,17 @@ class ScvmmApiServiceExecuteCommandSpec extends ScvmmSpec {
         given:
         def ctrl = controller()
         def opts = baseOpts(controllerServer: ctrl)
-        int runs = 0
-        context.executeCommandOnServer(ctrl, *_) >> { args ->
-            if (!(args[1] as String).contains('[ScriptBlock]::Create')) {
-                return Single.just(TaskResults.raw(''))
-            }
-            runs++
-            Single.just(TaskResults.raw(runs == 1 ? '\r\n[{"ID":"vm-1","Name":"vm1","StatusString":"Running"}]\r\n' : '\r\n'))
+        int calls = 0
+        context.executeCommandOnServer(ctrl, *_) >> {
+            calls++
+            Single.just(TaskResults.raw(calls == 1 ? '\r\n[{"ID":"vm-1","Name":"vm1","StatusString":"Running"}]\r\n' : '\r\n'))
         }
 
         when:
         def res = svc.listVirtualMachines(opts)
 
         then:
-        runs == 2
+        calls == 2
         res.success
         res.virtualMachines.size() == 1
         res.virtualMachines[0].ID == 'vm-1'

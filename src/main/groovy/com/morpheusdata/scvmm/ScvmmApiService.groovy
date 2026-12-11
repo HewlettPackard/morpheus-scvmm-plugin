@@ -43,56 +43,17 @@ class ScvmmApiService {
         return null
     }
 
-    /**
-     * Longest command sent to the controller in a single call. Morpheus core switches long commands to its own
-     * temp-file path above 2000 (agent) / 2500 (WinRM) characters, and its WinRM fallback to the Ruby client
-     * receives a truncated script when that path fails part-way, so longer scripts are staged by the plugin.
-     */
-    static final int MAX_INLINE_COMMAND_LENGTH = 1900
-    /** Base64 characters per staging call; a multiple of 4 so every chunk is independently valid. */
-    static final int STAGED_CHUNK_LENGTH = 1700
-    static final String STAGING_DIR = 'C:\\Windows\\Temp'
     static final String SOURCE_DISK_MISSING_MESSAGE = 'The source disk for this image is missing from the SCVMM library'
 
-    def executeCommand(command, opts) {
-        String commandText = command?.toString()
-        if (commandText != null && commandText.length() > MAX_INLINE_COMMAND_LENGTH) {
-            return executeStagedCommand(commandText, opts)
-        }
-        return executeControllerCommand(commandText, opts)
-    }
-
     /**
-     * Runs a long script as a sequence of short calls: base64 chunks are appended to a temp file on the
-     * controller, then a short command decodes it and dot-sources it, so it runs in the same scope (and with the
-     * same exit-code/stdout semantics) as an inline command. No call exceeds {@link #MAX_INLINE_COMMAND_LENGTH}.
+     * A command worked when it reports success and a zero (or no) exit code. The error text is not used: commands run
+     * through the Morpheus agent report an empty (non-null) error on success, and harmless stderr must not fail them.
      */
-    protected executeStagedCommand(String command, opts) {
-        String encoded = command.getBytes('UTF-8').encodeBase64().toString()
-        String stagingFile = "${STAGING_DIR}\\morpheus-scvmm-${UUID.randomUUID()}.b64"
-        for (int offset = 0; offset < encoded.length(); offset += STAGED_CHUNK_LENGTH) {
-            String chunk = encoded.substring(offset, Math.min(encoded.length(), offset + STAGED_CHUNK_LENGTH))
-            def out = executeControllerCommand("[System.IO.File]::AppendAllText('${stagingFile}','${chunk}')", opts)
-            if (!commandSucceeded(out)) {
-                log.warn("Staging ${command.length()}-character command on ${opts?.sshHost ?: 'unknown host'} failed: " +
-                        "success=${out?.success} exitCode=${out?.exitCode} error=${out?.error?.toString()?.take(2000)}")
-                executeControllerCommand("Remove-Item -LiteralPath '${stagingFile}' -Force -ErrorAction SilentlyContinue", opts)
-                return out
-            }
-        }
-        String run = "\$morpheusStagedFile='${stagingFile}'; " +
-                "try { \$morpheusStagedScript=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(" +
-                "[System.IO.File]::ReadAllText(\$morpheusStagedFile))) } " +
-                "finally { Remove-Item -LiteralPath \$morpheusStagedFile -Force -ErrorAction SilentlyContinue }; " +
-                ". ([ScriptBlock]::Create(\$morpheusStagedScript))"
-        return executeControllerCommand(run, opts)
-    }
-
     protected static boolean commandSucceeded(out) {
         out != null && out.success == true && (out.exitCode == null || out.exitCode.toString() == '0')
     }
 
-    protected executeControllerCommand(String command, opts) {
+    def executeCommand(command, opts) {
         ComputeServer controllerServer = resolveControllerServer(opts)
         if (controllerServer?.id && controllerServer.agentInstalled == true) {
             return morpheusContext.executeCommandOnServer(
@@ -195,7 +156,7 @@ class ScvmmApiService {
                 commands << "\$ignore = Import-SCLibraryPhysicalResource -SourcePath \"$sourcePath\" -SharePath \"$tgtFolder\" -OverwriteExistingFiles -VMMServer localhost"
                 commands << "Get-SCVirtualHardDisk | where {\$_.SharePath -like \"${tgtFolder}\\*\" -and \$_.State -ne 'Missing'} | Select ID"
                 def importRes = wrapExecuteCommand(generateCommandString(commands.join(";")), opts)
-                rtn.imageId = libraryImportSucceeded(importRes) ? firstId(importRes) : null
+                rtn.imageId = commandSucceeded(importRes) ? firstId(importRes) : null
                 String importFailure = null
 
                 if (!rtn.imageId) {
@@ -205,9 +166,9 @@ class ScvmmApiService {
                     copyCommands << "\$ignore = Get-SCLibraryShare -VMMServer localhost | Read-SCLibraryShare"
                     copyCommands << "Get-SCVirtualHardDisk | where {\$_.SharePath -like \"${tgtFolder}\\*\" -and \$_.State -ne 'Missing'} | Select ID"
                     def copyResult = wrapExecuteCommand(generateCommandString(copyCommands.join(";")), opts)
-                    rtn.imageId = libraryImportSucceeded(copyResult) ? firstId(copyResult) : null
+                    rtn.imageId = commandSucceeded(copyResult) ? firstId(copyResult) : null
                     if (!rtn.imageId) {
-                        log.error("Error in Copy-Item: ${describeResult(copyResult)}")
+                        log.error("Copy fallback did not produce a library VHD: ${describeResult(copyResult)}")
                         importFailure = importFailureReason(copyResult, importRes, tgtFolder)
                         out.success = false
                     }
@@ -228,18 +189,10 @@ class ScvmmApiService {
         return rtn
     }
 
-    /**
-     * A library import/copy worked when the command reports success. The error text is not used: commands run through
-     * the Morpheus agent report an empty (non-null) error on success, and harmless stderr must not fail an import
-     * that produced the VHD.
-     */
-    protected static boolean libraryImportSucceeded(result) {
-        commandSucceeded(result)
-    }
-
-    protected static firstId(result) {
+    /** The SCVMM ID of the first object a command returned, or null when it returned none. */
+    protected static String firstId(result) {
         def data = result?.data
-        data instanceof List && data ? data.first()?.ID : null
+        return data instanceof List && data ? data.first()?.ID : null
     }
 
     protected static String describeResult(result) {
@@ -253,7 +206,7 @@ class ScvmmApiService {
     protected static String importFailureReason(copyResult, importResult, String tgtFolder) {
         String reason = cleanPowerShellError(copyResult?.error) ?: cleanPowerShellError(importResult?.error)
         if (!reason) {
-            def failed = [copyResult, importResult].find { it != null && !libraryImportSucceeded(it) }
+            def failed = [copyResult, importResult].find { it != null && !commandSucceeded(it) }
             reason = failed ? "the command exited with code ${failed.exitCode ?: 'unknown'}" :
                     "no VHD appeared in the SCVMM library under ${tgtFolder}"
         }
