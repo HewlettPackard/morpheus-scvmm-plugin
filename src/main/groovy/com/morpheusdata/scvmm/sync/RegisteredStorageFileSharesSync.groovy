@@ -234,6 +234,10 @@ class RegisteredStorageFileSharesSync {
         }
     }
 
+    /**
+     * Brings one host's file-share storage volumes in line with the shares SCVMM reports for that host: creates a
+     * volume for each new share, updates existing ones and removes volumes for shares no longer registered.
+     */
     private void syncHostFileShareVolumes(hostId, hostToShareMap, morphDatastores, StorageVolumeType volumeType, Closure findMountPath) {
         ComputeServer host = context.services.computeServer.get(hostId)
         // Model classes do not implement equals(), so the volume type is matched on id/code rather than by identity;
@@ -325,6 +329,10 @@ class RegisteredStorageFileSharesSync {
         }.start()
     }
 
+    /**
+     * Whether a host volume is a registered file-share volume. Matches the volume type by id, falling back to its
+     * code, because model classes do not implement equals().
+     */
     protected static boolean isFileShareVolume(StorageVolume volume, StorageVolumeType volumeType) {
         if (volume?.type == null || volumeType == null) {
             return false

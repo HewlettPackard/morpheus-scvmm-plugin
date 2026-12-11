@@ -82,12 +82,12 @@ class DatastoresSync {
                 // A shared volume is reported once per host that can see it, but only a single record survives the
                 // de-duplication above. Keep every reported row per datastore so it can be scoped to every cluster
                 // that is able to place VMs on it, and so every reporting host gets its own host volume.
-                Map<String, List<Map>> rowsByDatastore = [:]
+                Map<String, List<Map>> datastoreRecordsByExternalId = [:]
                 scopedDatastores.each { data ->
-                    rowsByDatastore.get(getDataStoreExternalId(data).toString(), []) << data
+                    datastoreRecordsByExternalId.get(getDataStoreExternalId(data).toString(), []) << data
                 }
                 Map<String, Set<String>> hostNamesByDatastore = [:]
-                rowsByDatastore.each { externalId, rows ->
+                datastoreRecordsByExternalId.each { externalId, rows ->
                     Set<String> hostNames = rows.collect { normalizeHostName(it.vmHost) }.findAll { it } as Set
                     if (hostNames) {
                         hostNamesByDatastore[externalId] = hostNames
@@ -104,9 +104,9 @@ class DatastoresSync {
                 }.onDelete { removeItems ->
                     removeMissingDatastores(removeItems)
                 }.onUpdate { updateItems ->
-                    updateMatchedDatastores(updateItems, clusters, existingHosts, volumeType, hostNamesByDatastore, rowsByDatastore)
+                    updateMatchedDatastores(updateItems, clusters, existingHosts, volumeType, hostNamesByDatastore, datastoreRecordsByExternalId)
                 }.onAdd { itemsToAdd ->
-                    addMissingDatastores(itemsToAdd, clusters, existingHosts, volumeType, hostNamesByDatastore, rowsByDatastore)
+                    addMissingDatastores(itemsToAdd, clusters, existingHosts, volumeType, hostNamesByDatastore, datastoreRecordsByExternalId)
                 }.withLoadObjectDetailsFromFinder { List<SyncTask.UpdateItemDto<DatastoreIdentityProjection, Map>> updateItems ->
                     return context.async.cloud.datastore.listById(updateItems.collect { it.existingItem.id } as List<Long>)
                 }.start()
@@ -126,7 +126,7 @@ class DatastoresSync {
     }
 
     private void updateMatchedDatastores(List<SyncTask.UpdateItem<Datastore, Map>> updateList, clusters, existingHosts, volumeType,
-                                         Map<String, Set<String>> hostNamesByDatastore, Map<String, List<Map>> rowsByDatastore) {
+                                         Map<String, Set<String>> hostNamesByDatastore, Map<String, List<Map>> datastoreRecordsByExternalId) {
         try {
             log.debug("updateMatchedDatastores: ${updateList?.size()}")
             updateList.each { item ->
@@ -177,7 +177,7 @@ class DatastoresSync {
                 }
                 // Host volumes carry per-host size/mount data and may be missing for hosts that joined later, so they
                 // are synced every time, independently of whether the datastore record itself changed.
-                syncHostVolumes(masterItem, datastore, existingHosts, volumeType, rowsByDatastore)
+                syncHostVolumes(masterItem, datastore, existingHosts, volumeType, datastoreRecordsByExternalId)
             }
         } catch (e) {
             log.error("Error in updateMatchedDatastores method: ${e}", e)
@@ -185,7 +185,7 @@ class DatastoresSync {
     }
 
     private addMissingDatastores(Collection<Map> addList, clusters, existingHosts, volumeType,
-                                 Map<String, Set<String>> hostNamesByDatastore, Map<String, List<Map>> rowsByDatastore) {
+                                 Map<String, Set<String>> hostNamesByDatastore, Map<String, List<Map>> datastoreRecordsByExternalId) {
         log.debug("addMissingDatastores: addList?.size(): ${addList?.size()}")
         try {
             addList?.each { Map item ->
@@ -216,7 +216,7 @@ class DatastoresSync {
                 def savedDataStore = context.async.cloud.datastore.create(datastore).blockingGet()
                 log.debug("savedDataStore?.id: ${savedDataStore?.id}")
                 if (savedDataStore) {
-                    syncHostVolumes(item, savedDataStore, existingHosts, volumeType, rowsByDatastore)
+                    syncHostVolumes(item, savedDataStore, existingHosts, volumeType, datastoreRecordsByExternalId)
                 }
             }
         } catch (e) {
@@ -229,9 +229,9 @@ class DatastoresSync {
      * SCVMM sync which associates each reported row with its host. A host reporting the same datastore twice only
      * gets a single volume.
      */
-    private void syncHostVolumes(Map masterItem, Datastore datastore, existingHosts, volumeType, Map<String, List<Map>> rowsByDatastore) {
+    private void syncHostVolumes(Map masterItem, Datastore datastore, existingHosts, volumeType, Map<String, List<Map>> datastoreRecordsByExternalId) {
         def externalId = getDataStoreExternalId(masterItem)
-        List<Map> rows = rowsByDatastore?.get(externalId?.toString()) ?: [masterItem]
+        List<Map> rows = datastoreRecordsByExternalId?.get(externalId?.toString()) ?: [masterItem]
         Set<String> syncedHosts = [] as Set
         rows.each { row ->
             ComputeServer rowHost = findHost(existingHosts, row.vmHost)
