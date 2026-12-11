@@ -738,6 +738,25 @@ class VirtualMachineSyncSpec extends ScvmmSpec {
         bulkSaves == [[server]]
     }
 
+    def "updateMatchedVirtualMachines keeps capacityInfo in step with the agentless stats it publishes"() {
+        given:
+        // stale capacity from an earlier sync; saving the server makes core publish a stats row from these values
+        def capacity = new com.morpheusdata.model.ComputeCapacityInfo(maxMemory: 4096L * MB, usedMemory: 100L * MB, maxStorage: 10 * GB, usedStorage: 1 * GB)
+        def server = matched(powerState: ComputeServer.PowerState.off, maxStorage: 10 * GB, usedStorage: 1 * GB, capacityInfo: capacity)
+
+        when:
+        update([server], [vm(VirtualMachineState: 'PowerOff', TotalSize: 20 * GB, UsedSize: 2 * GB, MemoryAvailablePercentage: 25, CPUUtilization: 3)])
+
+        then:
+        1 * statsService.updateServerStats(server, 4096L * MB, 3072L * MB, 20 * GB, 2 * GB, 3f, false) >> Single.just(true)
+        bulkSaves == [[server]]
+        capacity.maxMemory == 4096L * MB
+        capacity.usedMemory == 3072L * MB
+        capacity.maxStorage == 20 * GB
+        capacity.usedStorage == 2 * GB
+        server.usedCpu == 3f
+    }
+
     def "updateMatchedVirtualMachines records no agentless stats for a running VM with an agent"() {
         when:
         update([matched(agentInstalled: true)], [vm()])

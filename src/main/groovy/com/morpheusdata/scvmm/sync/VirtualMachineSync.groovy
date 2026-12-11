@@ -536,6 +536,15 @@ class VirtualMachineSync {
                 updates = true
             }
             if (updates) {
+                // Saving the server makes core publish another stats row built from capacityInfo and usedCpu, so keep
+                // those in step with the SCVMM values published here; otherwise stale values would follow these.
+                server.usedCpu = cpuPercent
+                if (server.capacityInfo) {
+                    server.capacityInfo.maxMemory = maxMemory
+                    server.capacityInfo.usedMemory = usedMemory
+                    server.capacityInfo.maxStorage = maxStorage
+                    server.capacityInfo.usedStorage = usedStorage
+                }
                 context.async.stats.updateServerStats(server, maxMemory, usedMemory, maxStorage, usedStorage, cpuPercent, running).blockingGet()
                 def workload = context.services.workload.find(new DataQuery().withFilter('server.id', server.id))
                 if (workload) {
