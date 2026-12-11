@@ -8,6 +8,7 @@ import com.morpheusdata.scvmm.support.SpecFixtures
 import com.morpheusdata.scvmm.support.Domain
 import com.morpheusdata.scvmm.support.PsStub
 import com.morpheusdata.scvmm.support.ScvmmSpec
+import com.morpheusdata.model.TaskResult
 import com.morpheusdata.scvmm.support.TaskResults
 
 /**
@@ -224,7 +225,10 @@ class ScvmmApiServiceCreateServerSpec extends ScvmmSpec {
         0 * computeServerService.save(_)
         0 * svc.checkServerCreated(*_)
         rtn.success == false
-        rtn.errorMsg.startsWith("Failed to create VM with command: ${LAUNCH}")
+        rtn.errorMsg == 'Failed to create VM: SCVMM did not return the new virtual machine'
+
+        and: 'the temporary template and hardware profile are removed'
+        scripts.any { it.contains('Remove-SCHardwareProfile') && it.contains('Remove-SCVMTemplate') }
 
         where:
         why                    | data
@@ -232,6 +236,31 @@ class ScvmmApiServiceCreateServerSpec extends ScvmmSpec {
         'an empty list'        | []
         'a non-VM object'      | [[ID: 'job-1', ObjectType: 9]]
         'more than one object' | [[ID: 'a', ObjectType: 1], [ID: 'b', ObjectType: 1]]
+    }
+
+    def "createServer reports the cleaned SCVMM error when the launch returns no VM"() {
+        given:
+        psResponses[('New-SCVirtualMachine')] = new TaskResult(success: true, exitCode: '0', data: [],
+                error: 'New-SCVirtualMachine : Incomplete VMConfiguration was passed for creation of the virtual machine. (Error ID: 10730)')
+
+        when:
+        def rtn = svc.createServer(baseOpts())
+
+        then:
+        rtn.errorMsg == 'Failed to create VM: New-SCVirtualMachine : Incomplete VMConfiguration was passed for creation of the virtual machine. (Error ID: 10730)'
+        !rtn.errorMsg.contains(LAUNCH)
+    }
+
+    def "createServer reports the exit code when the launch fails without error text"() {
+        given:
+        psResponses[('New-SCVirtualMachine')] = new TaskResult(success: false, exitCode: '30', data: '', error: '')
+
+        when:
+        def rtn = svc.createServer(baseOpts())
+
+        then:
+        rtn.errorMsg == 'Error in launching VM: the command exited with code 30'
+        scripts.any { it.contains('Remove-SCVMTemplate') }
     }
 
     def "createServer returns success false with no errorMsg and no server when checkServerCreated fails"() {

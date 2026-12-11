@@ -383,6 +383,31 @@ class ScvmmApiServiceBuildCreateServerCommandsSpec extends Specification {
         createIdx > updateIdx + 1
     }
 
+    def "host placement that assigns no storage location aborts before New-SCVirtualMachine"() {
+        when:
+        def cmds = lines(apiService.buildCreateServerCommands(baseOpts(dynamicPrimary(), [volumePath: 'C:\\'])))
+        def guardIdx = cmds.findIndexOf { it.startsWith('if (-not $virtualMachineConfiguration.VMLocation)') }
+        def createIdx = cmds.findIndexOf { it.contains('New-SCVirtualMachine ') }
+
+        then:
+        guardIdx > cmds.findIndexOf { it.contains('Update-SCVMConfiguration') }
+        cmds[guardIdx].contains('assigned no storage location')
+        cmds[guardIdx].contains('Exit 30')
+        createIdx > guardIdx
+    }
+
+    def "a source disk that is missing from the library aborts before the temporary template is built"() {
+        when:
+        def cmds = lines(apiService.buildCreateServerCommands(baseOpts(dynamicPrimary())))
+        def vhdIdx = cmds.findIndexOf { it.startsWith('$VirtualHardDisk = Get-SCVirtualHardDisk') }
+
+        then:
+        cmds[vhdIdx + 1].startsWith("if (-not \$VirtualHardDisk -or \$VirtualHardDisk.State -eq 'Missing')")
+        cmds[vhdIdx + 1].contains(ScvmmApiService.SOURCE_DISK_MISSING_MESSAGE)
+        cmds[vhdIdx + 1].contains('Exit 29')
+        cmds.findIndexOf { it.contains('New-SCVMTemplate') } > vhdIdx + 1
+    }
+
     def "a failed cloud placement aborts before New-SCVirtualMachine"() {
         when:
         def cmds = lines(apiService.buildCreateServerCommands(baseOpts(dynamicPrimary(), [zone: [regionCode: 'cloud-guid'], hostExternalId: null, volumePath: null])))
