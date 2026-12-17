@@ -405,7 +405,7 @@ class ScvmmApiServiceListingsSpec extends Specification {
         'failure'      | TaskResults.raw('', 1)  || [success: false, hosts: []]
     }
 
-    def "listDatastores scopes volumes to the cloud's clusters when the zone has a regionCode"() {
+    def "listDatastores scopes volumes to every host in the SCVMM Cloud's host groups, standalone or clustered"() {
         given:
         respondAll([TaskResults.json([VmmPayloads.datastore()]), empty()])
 
@@ -415,8 +415,11 @@ class ScvmmApiServiceListingsSpec extends Specification {
         then:
         rtn.success
         rtn.datastores*.id == ['ds-1']
-        scripts[0].contains("Where-Object { \$_.ID -eq  'cloud-1' }")
-        scripts[0].contains('Get-SCVMHostCluster')
+        scripts[0].contains("Where-Object { \$_.ID -eq 'cloud-1' }")
+        scripts[0].contains('$cloudHostGroupPaths = @($cloud.HostGroup | ForEach-Object { $_.Path })')
+        scripts[0].contains("\$hostPath -eq \$_ -or \$hostPath.StartsWith(\$_ + '\\')")
+        scripts[0].contains('$hostIDs -contains $_.VMHost.ID')
+        !scripts[0].contains('Get-SCVMHostCluster')
     }
 
     def "listDatastores limits volumes to the configured host group and escapes single quotes"() {
