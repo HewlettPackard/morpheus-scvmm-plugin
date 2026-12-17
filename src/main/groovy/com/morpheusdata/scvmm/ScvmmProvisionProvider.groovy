@@ -539,7 +539,30 @@ class ScvmmProvisionProvider extends AbstractProvisionProvider implements Worklo
      */
     @Override
     ServiceResponse validateWorkload(Map opts) {
-        return validateServerConfigOptions(opts)
+        def rtn = validateServerConfigOptions(opts)
+        def storageError = vmmCloudStorageError(opts)
+        if (storageError) {
+            rtn.success = false
+            rtn.errors['volume'] = storageError
+        }
+        return rtn
+    }
+
+    /**
+     * With an SCVMM Cloud selected the SCVMM Cloud places the disks, so only Auto storage can be honoured. The wizard
+     * sends every volume's datastoreId ('auto', 'autoCluster' or a datastore id) and the cloud as zoneId.
+     */
+    protected String vmmCloudStorageError(Map opts) {
+        def zoneId = opts?.zoneId ?: opts?.cloud?.id ?: opts?.zone?.id
+        def pinned = (opts?.volumes ?: []).any { vol ->
+            def datastoreId = vol instanceof Map ? vol.datastoreId?.toString() : null
+            datastoreId && !(datastoreId in ['auto', 'autoCluster', 'null', '-1'])
+        }
+        if (!zoneId || !pinned || !zoneId.toString().isLong()) {
+            return null
+        }
+        Cloud cloud = context.services.cloud.get(zoneId.toString().toLong())
+        return cloud?.regionCode ? VMM_CLOUD_DATASTORE_NOT_SUPPORTED : null
     }
 
     @Override
