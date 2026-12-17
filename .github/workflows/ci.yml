@@ -4,9 +4,9 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, rc-1.0.0 ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, rc-1.0.0 ]
 
 concurrency:
   # Only allows one build per each workflow & branch/PR/tag.
@@ -168,4 +168,3 @@ jobs:
         env:
           ARTIFACTORY_USER: 'ci-token-forecasters'
           ARTIFACTORY_PASSWORD: ${{ secrets.CI_TOKEN_MORPHEUS }}
-
