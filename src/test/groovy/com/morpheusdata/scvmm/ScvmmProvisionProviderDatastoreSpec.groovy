@@ -186,6 +186,38 @@ class ScvmmProvisionProviderDatastoreSpec extends Specification {
     }
 
     // ----------------------------------------------------------------------------------------------------------
+    // getHostAndDatastore – SCVMM Cloud selected on the cloud
+    // ----------------------------------------------------------------------------------------------------------
+
+    @Unroll
+    def "with an SCVMM Cloud selected, #option storage leaves placement to the SCVMM Cloud"() {
+        given:
+        def vmmCloud = new Cloud(id: 1L, regionCode: 'vmm-cloud-guid')
+
+        when:
+        def (node, picked, volumePath, highlyAvailable) = provider.getHostAndDatastore(vmmCloud, account, null, null, null, option, 10L, null, 8L)
+
+        then:
+        node == null && picked == null && volumePath == null && highlyAvailable == false
+        0 * datastoreService.list(_)
+
+        where:
+        option << ['auto', 'autoCluster', null]
+    }
+
+    def "with an SCVMM Cloud selected, a specific datastore fails with a clear message"() {
+        given:
+        def vmmCloud = new Cloud(id: 1L, regionCode: 'vmm-cloud-guid')
+
+        when:
+        provider.getHostAndDatastore(vmmCloud, account, null, null, datastore(1L, 'ds', 500L, []), null, 10L, null, 8L)
+
+        then:
+        def e = thrown(Exception)
+        e.message == ScvmmProvisionProvider.VMM_CLOUD_DATASTORE_NOT_SUPPORTED
+    }
+
+    // ----------------------------------------------------------------------------------------------------------
     // getHostAndDatastore – Highly Available decision
     // ----------------------------------------------------------------------------------------------------------
 
