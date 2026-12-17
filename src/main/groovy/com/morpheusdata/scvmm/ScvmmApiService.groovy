@@ -3356,7 +3356,13 @@ For (\$i=0; \$i -le 10; \$i++) {
             def diskJobGuid = UUID.randomUUID().toString()
             //Start with an SCVMM Template or a VHD Image to create the OS Disk and volume
             if (isTemplate && templateId) {
-                // For a Template its all good
+                if (deployingToCloud) {
+                    // Cloud placement must already see the Morpheus hardware; passing -HardwareProfile to
+                    // New-SCVirtualMachine after placement fails in SCVMM with Error 20413.
+                    commands << "\$ignore = New-SCVMTemplate -Name \"$templateName\" -VMTemplate \$template -HardwareProfile \$HardwareProfile"
+                    commands << "if (-not \$?) { Write-Error \"Could not create a temporary template from template ${templateId}\"; Exit 23 }"
+                    commands << "\$template = Get-SCVMTemplate -All | where { \$_.Name -eq \"$templateName\" }"
+                }
             } else {
                 // virtualImage is an SCVMM VHD - locate this and use to form a Temporary Template
                 commands << "\$VirtualHardDisk = Get-SCVirtualHardDisk -VMMServer localhost -ID \"${imageId}\""
@@ -3428,7 +3434,8 @@ For (\$i=0; \$i -le 10; \$i++) {
                 commands << "\$ignore = Set-SCVMConfiguration -VMConfiguration \$virtualMachineConfiguration -CapabilityProfile \$CapabilityProfile -cloud \$cloud"
                 commands << "\$ignore = Update-SCVMConfiguration -VMConfiguration \$virtualMachineConfiguration"
                 commands << "if (-not \$?) { Write-Error \"VM placement failed for cloud ${zone.regionCode}\"; Exit 28 }"
-                def newVMString = "\$createdVm = New-SCVirtualMachine -Name \"$vmId\" -VMConfiguration \$virtualMachineConfiguration ${isSysprep ? "-AnswerFile \$AnswerFile" : ""} -HardwareProfile \$HardwareProfile -JobGroup \"$diskJobGuid\" -StartAction \"TurnOnVMIfRunningWhenVSStopped\" -RunAsynchronously -StopAction \"SaveVM\""
+                // The hardware profile is already in the temporary template the configuration was built from
+                def newVMString = "\$createdVm = New-SCVirtualMachine -Name \"$vmId\" -VMConfiguration \$virtualMachineConfiguration ${isSysprep ? "-AnswerFile \$AnswerFile" : ""} -JobGroup \"$diskJobGuid\" -StartAction \"TurnOnVMIfRunningWhenVSStopped\" -RunAsynchronously -StopAction \"SaveVM\""
                 newVMString = appendOSCustomization(newVMString, opts)
                 commands << newVMString
             } else {

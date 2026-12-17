@@ -421,6 +421,48 @@ class ScvmmApiServiceBuildCreateServerCommandsSpec extends Specification {
         createIdx > updateIdx + 1
     }
 
+    def "a template deployment to a VMM cloud is placed with the Morpheus hardware already in a temporary template"() {
+        when:
+        def rtn = apiService.buildCreateServerCommands(baseOpts(poolPrimary(), [zone: [regionCode: 'cloud-guid'], hostExternalId: null, volumePath: null,
+                                                                                 isTemplate: true, templateId: 'tpl-1']))
+        def cmds = lines(rtn)
+        def tmpIdx = cmds.findIndexOf { it.startsWith('$ignore = New-SCVMTemplate') }
+        def configIdx = cmds.findIndexOf { it.startsWith('$virtualMachineConfiguration = New-SCVMConfiguration') }
+        def poolIdx = cmds.findIndexOf { it.startsWith('$VNAConfigs = ') }
+        def placeIdx = cmds.findIndexOf { it.contains('Set-SCVMConfiguration') && it.contains('-cloud $cloud') }
+        def create = cmds.find { it.startsWith('$createdVm = New-SCVirtualMachine') }
+
+        then:
+        cmds[tmpIdx] == "\$ignore = New-SCVMTemplate -Name \"${rtn.templateName}\" -VMTemplate \$template -HardwareProfile \$HardwareProfile"
+        cmds[tmpIdx + 1].startsWith('if (-not $?) {') && cmds[tmpIdx + 1].contains('Exit 23')
+        cmds[tmpIdx + 2] == "\$template = Get-SCVMTemplate -All | where { \$_.Name -eq \"${rtn.templateName}\" }"
+        tmpIdx < configIdx && configIdx < poolIdx && poolIdx < placeIdx
+        !create.contains('-HardwareProfile')
+    }
+
+    def "a VHD image deployment to a VMM cloud does not re-apply the hardware profile after placement"() {
+        when:
+        def cmds = lines(apiService.buildCreateServerCommands(baseOpts(dynamicPrimary(), [zone: [regionCode: 'cloud-guid'], hostExternalId: null, volumePath: null])))
+        def create = cmds.find { it.startsWith('$createdVm = New-SCVirtualMachine') }
+
+        then:
+        cmds.any { it.contains('New-SCVMTemplate') && it.contains('-HardwareProfile $HardwareProfile') && !it.contains('-VMTemplate') }
+        !create.contains('-HardwareProfile')
+    }
+
+    def "a sysprep template deployment to a VMM cloud keeps its OS customisation"() {
+        when:
+        def cmds = lines(apiService.buildCreateServerCommands(baseOpts(dynamicPrimary(), [zone: [regionCode: 'cloud-guid'], hostExternalId: null, volumePath: null,
+                isTemplate: true, templateId: 'tpl-1', isSysprep: true, OSName: 'Windows Server 2022 Standard', unattendPath: '\\\\lib\\unattend.xml', hostname: 'web01'])))
+        def create = cmds.find { it.startsWith('$createdVm = New-SCVirtualMachine') }
+
+        then:
+        cmds.any { it.contains('New-SCVMTemplate') && it.contains('-VMTemplate $template') }
+        create.contains('-AnswerFile $AnswerFile')
+        create.endsWith('-ComputerName "web01"')
+        !create.contains('-HardwareProfile')
+    }
+
     // ---------------------------------------------------------------- clone / generation / disks / sysprep
 
     private static final long GB = 1024L * 1024L * 1024L
