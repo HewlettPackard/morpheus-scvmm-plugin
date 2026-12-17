@@ -151,7 +151,7 @@ jobs:
 
   publish-to-artifactory:
     needs: build 
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/rc-1.0.0'
     runs-on: ubuntu-latest
     permissions:
       contents: read
