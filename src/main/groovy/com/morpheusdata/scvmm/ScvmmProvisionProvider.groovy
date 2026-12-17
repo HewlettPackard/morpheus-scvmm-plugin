@@ -40,6 +40,7 @@ import groovy.json.JsonSlurper
 class ScvmmProvisionProvider extends AbstractProvisionProvider implements WorkloadProvisionProvider, HostProvisionProvider, ResourceProvisionProvider, ProvisionProvider.HypervisorProvisionFacet, HostProvisionProvider.ResizeFacet, WorkloadProvisionProvider.ResizeFacet, ProvisionProvider.BlockDeviceNameFacet, ProvisionProvider.HypervisorConsoleFacet {
     public static final String PROVIDER_CODE = 'scvmm.provision'
     public static final String PROVISION_TYPE_CODE = 'scvmm'
+    static final String VMM_CLOUD_DATASTORE_NOT_SUPPORTED = 'Only Auto datastore is available for SCVMM Cloud.'
     public static final diskNames = ['sda', 'sdb', 'sdc', 'sdd', 'sde', 'sdf', 'sdg', 'sdh', 'sdi', 'sdj', 'sdk', 'sdl']
 
     protected MorpheusContext context
@@ -538,7 +539,30 @@ class ScvmmProvisionProvider extends AbstractProvisionProvider implements Worklo
      */
     @Override
     ServiceResponse validateWorkload(Map opts) {
-        return validateServerConfigOptions(opts)
+        def rtn = validateServerConfigOptions(opts)
+        def storageError = vmmCloudStorageError(opts)
+        if (storageError) {
+            rtn.success = false
+            rtn.errors['volume'] = storageError
+        }
+        return rtn
+    }
+
+    /**
+     * With an SCVMM Cloud selected the SCVMM Cloud places the disks, so only Auto storage can be honoured. The wizard
+     * sends every volume's datastoreId ('auto', 'autoCluster' or a datastore id) and the cloud as zoneId.
+     */
+    protected String vmmCloudStorageError(Map opts) {
+        def zoneId = opts?.zoneId ?: opts?.cloud?.id ?: opts?.zone?.id
+        def pinned = (opts?.volumes ?: []).any { vol ->
+            def datastoreId = vol instanceof Map ? vol.datastoreId?.toString() : null
+            datastoreId && !(datastoreId in ['auto', 'autoCluster', 'null', '-1'])
+        }
+        if (!zoneId || !pinned || !zoneId.toString().isLong()) {
+            return null
+        }
+        Cloud cloud = context.services.cloud.get(zoneId.toString().toLong())
+        return cloud?.regionCode ? VMM_CLOUD_DATASTORE_NOT_SUPPORTED : null
     }
 
     @Override
@@ -2331,7 +2355,10 @@ class ScvmmProvisionProvider extends AbstractProvisionProvider implements Worklo
         clusterId = clusterId && clusterId != 'null' ? clusterId : null
         hostId = hostId && hostId.toString().trim() != '' ? hostId : null
         def zoneHasCloud = cloud.regionCode != null && cloud.regionCode != ''
-        if (zoneHasCloud && !clusterId && !hostId && !datastore && (datastoreOption == 'auto' || !datastoreOption)) {
+        if (zoneHasCloud && datastore) {
+            throw new Exception(VMM_CLOUD_DATASTORE_NOT_SUPPORTED)
+        }
+        if (zoneHasCloud && !clusterId && !hostId && !datastore && (datastoreOption in ['auto', 'autoCluster'] || !datastoreOption)) {
             return [node, datastore, volumePath, highlyAvailable]
         }
         // If host specified by the user, then use it

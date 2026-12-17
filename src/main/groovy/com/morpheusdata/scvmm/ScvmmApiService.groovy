@@ -1072,36 +1072,34 @@ foreach (\$cloud in \$clouds) {
 			def commandStr
 			if (opts.zone.regionCode) {
 				log.debug("Fetching storage volumes for cloud ${opts.zone.regionCode} with offset ${offset} and pageSize ${pageSize}")
+				// Every host in the VMM Cloud's host groups (and their child groups), standalone or clustered; the
+				// wizard only offers "Auto" storage when the cloud has at least one datastore.
 				commandStr = """\$report = @()
-				\$cloud = Get-SCCloud -VMMServer localhost | Where-Object { \$_.ID -eq  \'${opts.zone.regionCode}\' }
+				\$cloud = Get-SCCloud -VMMServer localhost | Where-Object { \$_.ID -eq \'${opts.zone.regionCode}\' }
 				if (\$cloud) {
-					\$cloudHostGroupPath = \$cloud.HostGroup.Path
-					\$clusters = Get-SCVMHostCluster -VMMServer localhost | Where-Object { \$_.HostGroup.Path -eq \$cloudHostGroupPath }
-					foreach (\$cluster in \$clusters) {
-						\$hosts = Get-SCVMHost -VMMServer localhost | Where-Object { \$_.HostCluster.ID -eq \$cluster.ID }
-						\$allVolumes = @()
-						if (\$hosts.Count -gt 0) {
-							\$hostIDs = \$hosts | Select-Object -ExpandProperty ID
-							\$allVolumes = Get-SCStorageVolume -VMMServer localhost | Where-Object { \$hostIDs -contains \$_.VMHost.ID } | Sort-Object -Property ID | Select-Object -Skip $offset -First $pageSize
+					\$cloudHostGroupPaths = @(\$cloud.HostGroup | ForEach-Object { \$_.Path })
+					\$hosts = Get-SCVMHost -VMMServer localhost | Where-Object {
+						\$hostPath = \$_.VMHostGroup.Path
+						@(\$cloudHostGroupPaths | Where-Object { \$hostPath -eq \$_ -or \$hostPath.StartsWith(\$_ + '\\') }).Count -gt 0
+					}
+					\$hostIDs = @(\$hosts | Select-Object -ExpandProperty ID)
+					\$allVolumes = Get-SCStorageVolume -VMMServer localhost | Where-Object { \$hostIDs -contains \$_.VMHost.ID } | Sort-Object -Property ID | Select-Object -Skip $offset -First $pageSize
+					foreach (\$StorageVolume in \$allVolumes) {
+						\$data = New-Object PSObject -property @{
+							id = \$StorageVolume.ID
+							name = \$StorageVolume.Name
+							storageVolumeID = \$StorageVolume.StorageVolumeID
+							partitionUniqueID = \$StorageVolume.PartitionUniqueID
+							capacity = \$StorageVolume.Capacity
+							freeSpace = \$StorageVolume.FreeSpace
+							isClusteredSharedVolume = \$StorageVolume.IsClusterSharedVolume
+							vmHost = \$StorageVolume.VMHost.Name
+							isAvailableForPlacement = \$StorageVolume.IsAvailableForPlacement
+							hostDisk = \$StorageVolume.HostDisk.Name
+							size = \$StorageVolume.Size
+							mountPoints = \$StorageVolume.MountPoints
 						}
-						\$allVolumes = \$allVolumes | Sort-Object storageVolumeID -Unique
-						foreach (\$StorageVolume in \$allVolumes) {
-							\$data = New-Object PSObject -property @{
-								id = \$StorageVolume.ID
-								name = \$StorageVolume.Name
-								storageVolumeID = \$StorageVolume.StorageVolumeID
-								partitionUniqueID = \$StorageVolume.PartitionUniqueID
-								capacity = \$StorageVolume.Capacity
-								freeSpace = \$StorageVolume.FreeSpace
-								isClusteredSharedVolume = \$StorageVolume.IsClusterSharedVolume
-								vmHost = \$StorageVolume.VMHost.Name
-								isAvailableForPlacement = \$StorageVolume.IsAvailableForPlacement
-								hostDisk = \$StorageVolume.HostDisk.Name
-								size = \$StorageVolume.Size
-								mountPoints = \$StorageVolume.MountPoints
-							}
-							\$report += \$data
-						}
+						\$report += \$data
 					}
 				}
 				\$report """
