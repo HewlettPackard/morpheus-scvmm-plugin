@@ -187,6 +187,33 @@ class ScvmmProvisionProviderOptionsSpec extends ScvmmSpec {
         provider.validateWorkload([config: [scvmmNetworkId: 'n', template: '']]).success
     }
 
+    def "validateWorkload rejects a specific datastore on a volume when the cloud has an SCVMM Cloud selected"() {
+        given:
+        cloudService.get(5L) >> Domain.cloud(id: 5L, regionCode: 'vmm-cloud-guid')
+
+        when:
+        def result = provider.validateWorkload([zoneId: 5L, config: [scvmmNetworkId: 'n'],
+                                                volumes: [[name: 'root', datastoreId: 'auto'], [name: 'data-1', datastoreId: '7']]])
+
+        then:
+        !result.success
+        result.errors == [volume: ScvmmProvisionProvider.VMM_CLOUD_DATASTORE_NOT_SUPPORTED]
+    }
+
+    def "validateWorkload accepts #why"() {
+        given:
+        cloudService.get(5L) >> Domain.cloud(id: 5L, regionCode: regionCode)
+
+        expect:
+        provider.validateWorkload([zoneId: 5L, config: [scvmmNetworkId: 'n'], volumes: [[name: 'root', datastoreId: datastoreId]]]).success
+
+        where:
+        why                                                | regionCode       | datastoreId
+        'Auto storage with an SCVMM Cloud selected'        | 'vmm-cloud-guid' | 'auto'
+        'Auto - Cluster storage with an SCVMM Cloud'       | 'vmm-cloud-guid' | 'autoCluster'
+        'a specific datastore on a host group cloud'       | null             | '7'
+    }
+
     def "validateWorkload keeps only the last message per field when several errors share it"() {
         when:
         def result = provider.validateWorkload([networkInterfaces: [[network: [:]], [network: [:]]]])
