@@ -40,7 +40,7 @@ import groovy.json.JsonSlurper
 class ScvmmProvisionProvider extends AbstractProvisionProvider implements WorkloadProvisionProvider, HostProvisionProvider, ResourceProvisionProvider, ProvisionProvider.HypervisorProvisionFacet, HostProvisionProvider.ResizeFacet, WorkloadProvisionProvider.ResizeFacet, ProvisionProvider.BlockDeviceNameFacet, ProvisionProvider.HypervisorConsoleFacet {
     public static final String PROVIDER_CODE = 'scvmm.provision'
     public static final String PROVISION_TYPE_CODE = 'scvmm'
-    static final String VMM_CLOUD_DATASTORE_NOT_SUPPORTED = 'Selecting a datastore is not supported when an SCVMM Cloud is selected for this cloud. Choose Auto for storage.'
+    static final String VMM_CLOUD_DATASTORE_NOT_SUPPORTED = 'Only Auto datastore is available for SCVMM Cloud.'
     public static final diskNames = ['sda', 'sdb', 'sdc', 'sdd', 'sde', 'sdf', 'sdg', 'sdh', 'sdi', 'sdj', 'sdk', 'sdl']
 
     protected MorpheusContext context
