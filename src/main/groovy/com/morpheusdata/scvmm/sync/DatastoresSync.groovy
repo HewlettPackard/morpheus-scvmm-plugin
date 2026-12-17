@@ -47,6 +47,10 @@ class DatastoresSync {
             def scvmmOpts = apiService.getScvmmZoneAndHypervisorOpts(context, cloud, node)
             def listResults = apiService.listDatastores(scvmmOpts)
             log.debug("DatastoresSync: listResults: ${listResults}")
+            if (listResults.success == true && !listResults.datastores && cloud.regionCode) {
+                log.warn("DatastoresSync: the SCVMM Cloud selected for cloud ${cloud.name} has no host storage volumes, so instances " +
+                        "can not be given a storage location. Add hosts with storage to the SCVMM Cloud's host groups.")
+            }
             if (listResults.success == true && listResults.datastores) {
                 List<ComputeServer> existingHosts = context.services.computeServer.list(new DataQuery().withFilter('zone.id', cloud.id)
                         .withFilter('computeServerType.code', 'scvmmHypervisor'))
